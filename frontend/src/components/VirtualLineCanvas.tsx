@@ -1,0 +1,264 @@
+import React, { useRef, useState } from "react";
+import type { LiveTrackBox } from "../api/types";
+
+export interface CalibrationValues {
+  line_x1: number;
+  line_y1: number;
+  line_x2: number;
+  line_y2: number;
+  inside_ref_x: number;
+  inside_ref_y: number;
+}
+
+interface Props {
+  imageUrl?: string | null;
+  calibration: CalibrationValues;
+  editable?: boolean;
+  onChange?: (next: CalibrationValues) => void;
+  tracks?: LiveTrackBox[];
+  lastCrossing?: {
+    direction: "ENTRY" | "EXIT";
+    track_id: number;
+    bus_code: string;
+    plate: string;
+    frame_number: number;
+  } | null;
+  emptyLabel?: string;
+}
+
+type DragTarget = "p1" | "p2" | "inside" | null;
+
+export const VirtualLineCanvas: React.FC<Props> = ({
+  imageUrl,
+  calibration,
+  editable = false,
+  onChange,
+  tracks = [],
+  lastCrossing,
+  emptyLabel = "No camera frame available yet. Upload a video or load the sample clip to preview the gate view.",
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState<DragTarget>(null);
+
+  const clamp = (v: number) => Math.max(0.03, Math.min(0.97, Number(v.toFixed(3))));
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!editable || !dragging || !onChange || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const nx = clamp((e.clientX - rect.left) / Math.max(rect.width, 1));
+    const ny = clamp((e.clientY - rect.top) / Math.max(rect.height, 1));
+    if (dragging === "p1") {
+      onChange({ ...calibration, line_x1: nx, line_y1: ny });
+    } else if (dragging === "p2") {
+      onChange({ ...calibration, line_x2: nx, line_y2: ny });
+    } else if (dragging === "inside") {
+      onChange({ ...calibration, inside_ref_x: nx, inside_ref_y: ny });
+    }
+  };
+
+  const stopDrag = () => setDragging(null);
+
+  // Compute midpoint & normal arrow toward INSIDE zone for visual clarity
+  const midX = (calibration.line_x1 + calibration.line_x2) / 2;
+  const midY = (calibration.line_y1 + calibration.line_y2) / 2;
+  const dx = calibration.line_x2 - calibration.line_x1;
+  const dy = calibration.line_y2 - calibration.line_y1;
+  const len = Math.hypot(dx, dy) || 1;
+  // Unit perpendicular vector oriented toward inside_ref
+  let nx = -dy / len;
+  let ny = dx / len;
+  const dot = nx * (calibration.inside_ref_x - midX) + ny * (calibration.inside_ref_y - midY);
+  if (dot < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative w-full aspect-[16/10] bg-slate-900 rounded-xl overflow-hidden border border-slate-700 select-none"
+    >
+      {imageUrl ? (
+        <img
+          src={imageUrl}
+          alt="Campus gate camera view"
+          className="w-full h-full object-fill block"
+          draggable={false}
+        />
+      ) : (
+        <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 p-6 text-center bg-gradient-to-b from-slate-900 to-slate-950">
+          <div className="w-12 h-12 rounded-full border border-slate-700 flex items-center justify-center mb-3 text-teal-400 font-mono text-xs">
+            GATE
+          </div>
+          <p className="text-xs max-w-sm leading-relaxed">{emptyLabel}</p>
+        </div>
+      )}
+
+      <svg
+        viewBox="0 0 1000 625"
+        preserveAspectRatio="none"
+        className={`absolute inset-0 w-full h-full ${editable ? "cursor-crosshair" : "pointer-events-none"}`}
+        onPointerMove={handlePointerMove}
+        onPointerUp={stopDrag}
+        onPointerLeave={stopDrag}
+      >
+        {/* Virtual Gate Line */}
+        <line
+          x1={calibration.line_x1 * 1000}
+          y1={calibration.line_y1 * 625}
+          x2={calibration.line_x2 * 1000}
+          y2={calibration.line_y2 * 625}
+          stroke="#14B8A6"
+          strokeWidth="4"
+          strokeDasharray="12 8"
+        />
+
+        {/* ENTRY direction arrow pointing from OUTSIDE -> INSIDE */}
+        <line
+          x1={(midX - nx * 0.08) * 1000}
+          y1={(midY - ny * 0.08) * 625}
+          x2={(midX + nx * 0.10) * 1000}
+          y2={(midY + ny * 0.10) * 625}
+          stroke="#10B981"
+          strokeWidth="3.5"
+        />
+        <circle
+          cx={(midX + nx * 0.10) * 1000}
+          cy={(midY + ny * 0.10) * 625}
+          r="6"
+          fill="#10B981"
+        />
+
+        {/* Zone Badges */}
+        <g transform={`translate(${calibration.inside_ref_x * 1000}, ${calibration.inside_ref_y * 625})`}>
+          <rect x="-78" y="-16" width="156" height="32" rx="8" fill="rgba(16,185,129,0.88)" />
+          <text
+            x="0"
+            y="5"
+            textAnchor="middle"
+            fill="#FFFFFF"
+            fontSize="14"
+            fontWeight="700"
+            fontFamily="sans-serif"
+          >
+            INSIDE CAMPUS
+          </text>
+          {editable && (
+            <circle
+              cx="0"
+              cy="0"
+              r="18"
+              fill="transparent"
+              stroke="#FFFFFF"
+              strokeWidth="2"
+              className="cursor-grab"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDragging("inside");
+              }}
+            />
+          )}
+        </g>
+
+        <g
+          transform={`translate(${Math.max(90, Math.min(910, (midX - nx * 0.20) * 1000))}, ${Math.max(
+            26,
+            Math.min(595, (midY - ny * 0.20) * 625)
+          )})`}
+        >
+          <rect x="-82" y="-15" width="164" height="30" rx="8" fill="rgba(15,23,42,0.85)" stroke="#64748B" />
+          <text
+            x="0"
+            y="5"
+            textAnchor="middle"
+            fill="#E2E8F0"
+            fontSize="13"
+            fontWeight="700"
+            fontFamily="sans-serif"
+          >
+            OUTSIDE CAMPUS
+          </text>
+        </g>
+
+        {/* Live Bounding Boxes & Temporary Track IDs */}
+        {tracks.map((t) => {
+          const rx = t.x1 * 1000;
+          const ry = t.y1 * 625;
+          const rw = Math.max(4, (t.x2 - t.x1) * 1000);
+          const rh = Math.max(4, (t.y2 - t.y1) * 625);
+          return (
+            <g key={t.track_id}>
+              <rect
+                x={rx}
+                y={ry}
+                width={rw}
+                height={rh}
+                fill="rgba(56, 189, 248, 0.12)"
+                stroke="#38BDF8"
+                strokeWidth="3"
+                rx="4"
+              />
+              <rect x={rx} y={Math.max(0, ry - 26)} width="132" height="24" rx="4" fill="#0284C7" />
+              <text
+                x={rx + 8}
+                y={Math.max(16, ry - 9)}
+                fill="#FFFFFF"
+                fontSize="13"
+                fontWeight="700"
+                fontFamily="monospace"
+              >
+                Track T-{t.track_id} ({Math.round(t.conf * 100)}%)
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Editable Line Handles */}
+        {editable && (
+          <>
+            <circle
+              cx={calibration.line_x1 * 1000}
+              cy={calibration.line_y1 * 625}
+              r="11"
+              fill="#14B8A6"
+              stroke="#FFFFFF"
+              strokeWidth="3"
+              className="cursor-grab"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDragging("p1");
+              }}
+            />
+            <circle
+              cx={calibration.line_x2 * 1000}
+              cy={calibration.line_y2 * 625}
+              r="11"
+              fill="#14B8A6"
+              stroke="#FFFFFF"
+              strokeWidth="3"
+              className="cursor-grab"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDragging("p2");
+              }}
+            />
+          </>
+        )}
+      </svg>
+
+      {lastCrossing && (
+        <div
+          className={`absolute top-3 left-3 px-3 py-1.5 rounded-lg text-xs font-semibold shadow-md border backdrop-blur-sm ${
+            lastCrossing.direction === "ENTRY"
+              ? "bg-emerald-950/90 text-emerald-200 border-emerald-500/60"
+              : "bg-amber-950/90 text-amber-200 border-amber-500/60"
+          }`}
+        >
+          Last Crossing: <span className="font-bold">{lastCrossing.direction}</span> ·{" "}
+          <span className="font-mono">{lastCrossing.bus_code}</span> ({lastCrossing.plate}) · Track T-
+          {lastCrossing.track_id}
+        </div>
+      )}
+    </div>
+  );
+};

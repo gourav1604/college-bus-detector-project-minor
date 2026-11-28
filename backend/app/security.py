@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+from urllib.parse import urlparse, urlunparse
+
+import bcrypt
+import jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.database import get_db
+from app.models import User
+
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00\t]")
+
+
+def hash_password(plain_password: str) -> str:
+    salt = bcrypt.gensalt(rounds=12)
+    return bcrypt.hashpw(plain_password.encode("utf-8"), salt).decode("utf-8")
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(plain_password.encode("utf-8"), password_hash.encode("utf-8"))
+    except ValueError:
+        return False
+
+
+def create_access_token(user: User, expires_minutes: Optional[int] = None) -> str:
+    expire_delta = timedelta(minutes=expires_minutes or settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user.id),
+        "username": user.username,
+        "role": user.role,
+        "iat": int(now.timestamp()),
+        "exp": int((now + expire_delta).timestamp()),
+    }
+    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def decode_access_token(token: str) -> dict:
+    try:
+        return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token has expired.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please sign in.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    payload = decode_access_token(credentials.credentials)
+    user_id_raw = payload.get("sub")
+    if not user_id_raw:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed auth token.")
+
+    user = db.get(User, int(user_id_raw))
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account is inactive or missing.")
+    return user
+
+
+def require_operator_or_admin(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role not in ("admin", "operator"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: operator or administrator role required.",
+        )
+    return current_user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: administrator privileges required for this action.",
+        )
+    return current_user
+
+
+def validate_rtsp_url(raw_url: str) -> str:
+    """Validate an RTSP/RTSPS URL and reject unsafe schemes or control characters."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("RTSP stream URL cannot be empty.")
+    if _CONTROL_CHARS_RE.search(cleaned):
+        raise ValueError("RTSP stream URL contains invalid control characters.")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("rtsp", "rtsps"):
+        raise ValueError("Stream URL must start with rtsp:// or rtsps://.")
+    if not parsed.hostname:
+        raise ValueError("Stream URL must include a valid camera hostname or IP address.")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("Stream URL port must be between 1 and 65535.")
+    return cleaned
+
+
+def mask_rtsp_url(uri: Optional[str]) -> Optional[str]:
+    """Redact credentials from RTSP URLs or strip absolute host directory paths for UI/logs."""
+    if not uri:
+        return None
+    parsed = urlparse(uri)
+    if parsed.scheme.lower() in ("rtsp", "rtsps"):
+        host_part = parsed.hostname or ""
+        if parsed.port:
+            host_part = f"{host_part}:{parsed.port}"
+        if parsed.username:
+            netloc = f"{parsed.username}:****@{host_part}"
+        elif parsed.password:
+            netloc = f"****@{host_part}"
+        else:
+            netloc = host_part
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, ""))
+    return uri
