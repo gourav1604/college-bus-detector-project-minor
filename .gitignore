@@ -31,9 +31,13 @@ frontend/blob-report/
 frontend/playwright/.cache/
 *.tsbuildinfo
 
-# Env & IDE
+# Env, Keys & IDE
 .env
 .env.local
+*.pem
+*.key
+*.p12
+*.pfx
 .DS_Store
 Thumbs.db
 .vscode/
